@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+
+data/
+output/
+state/
+logs/
+tmp/
+
+.DS_Store
