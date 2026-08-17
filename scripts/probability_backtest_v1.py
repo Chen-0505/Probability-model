@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V1/V2 probability model and walk-forward backtest for a single stock.
+"""V1/V2/V3 probability model and walk-forward backtest for a single stock.
 
 The model predicts:
   P(future event is true | current close information)
@@ -15,6 +15,11 @@ Features:
 - stock 20-day relative strength versus sector ETF
 - stock 60-day relative strength versus SPY
 - stock 60-day relative strength versus sector ETF
+- price versus moving averages
+- moving-average slopes and trend alignment
+- drawdown from recent highs and extension versus MA20
+- volatility regime and recent max daily move features
+- RSI14
 
 This is research tooling only. It does not place trades.
 """
@@ -44,6 +49,18 @@ FEATURES = [
     "r20_vs_sector",
     "r60_vs_spy",
     "r60_vs_sector",
+    "price_vs_ma20",
+    "price_vs_ma50",
+    "ma20_slope_5",
+    "ma50_slope_10",
+    "ma20_above_ma50",
+    "drawdown_from_20d_high",
+    "drawdown_from_60d_high",
+    "extension_vs_ma20",
+    "vol20_vs_vol60",
+    "max_daily_drop_20d",
+    "max_daily_gain_20d",
+    "rsi14",
 ]
 
 
@@ -200,12 +217,35 @@ def pct_return(closes: list[float], idx: int, lookback: int) -> float:
     return closes[idx] / closes[idx - lookback] - 1.0
 
 
+def mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
 def stdev(values: list[float]) -> float:
     if len(values) < 2:
         return 0.0
     avg = sum(values) / len(values)
     var = sum((value - avg) ** 2 for value in values) / (len(values) - 1)
     return math.sqrt(max(0.0, var))
+
+
+def rsi(closes: list[float], idx: int, lookback: int = 14) -> float:
+    gains = []
+    losses = []
+    for j in range(idx - lookback + 1, idx + 1):
+        change = closes[j] / closes[j - 1] - 1.0
+        if change >= 0:
+            gains.append(change)
+            losses.append(0.0)
+        else:
+            gains.append(0.0)
+            losses.append(abs(change))
+    avg_gain = mean(gains)
+    avg_loss = mean(losses)
+    if avg_loss <= 1e-12:
+        return 1.0
+    rs = avg_gain / avg_loss
+    return 1.0 - (1.0 / (1.0 + rs))
 
 
 def sigmoid(value: float) -> float:
@@ -275,9 +315,14 @@ def build_samples(
     start = 60
     stop = len(dates) - horizon_days
     for idx in range(start, stop):
-        daily_returns = [
+        daily_returns_20 = [
             math.log(stock_closes[j] / stock_closes[j - 1])
             for j in range(idx - 19, idx + 1)
+            if stock_closes[j] > 0 and stock_closes[j - 1] > 0
+        ]
+        daily_returns_60 = [
+            math.log(stock_closes[j] / stock_closes[j - 1])
+            for j in range(idx - 59, idx + 1)
             if stock_closes[j] > 0 and stock_closes[j - 1] > 0
         ]
         avg_volume20 = sum(volumes[idx - 20 : idx]) / 20
@@ -292,6 +337,20 @@ def build_samples(
         spy_r60 = pct_return(spy_closes, idx, 60)
         sector_r20 = pct_return(sector_closes, idx, 20)
         sector_r60 = pct_return(sector_closes, idx, 60)
+        price = stock_closes[idx]
+        ma20 = mean(stock_closes[idx - 19 : idx + 1])
+        ma50 = mean(stock_closes[idx - 49 : idx + 1])
+        ma20_prev5 = mean(stock_closes[idx - 24 : idx - 4])
+        ma50_prev10 = mean(stock_closes[idx - 59 : idx - 9])
+        high20 = max(stock_closes[idx - 19 : idx + 1])
+        high60 = max(stock_closes[idx - 59 : idx + 1])
+        simple_returns_20 = [
+            stock_closes[j] / stock_closes[j - 1] - 1.0
+            for j in range(idx - 19, idx + 1)
+            if stock_closes[j] > 0 and stock_closes[j - 1] > 0
+        ]
+        vol20 = stdev(daily_returns_20) * math.sqrt(252)
+        vol60 = stdev(daily_returns_60) * math.sqrt(252)
         if label_mode == "absolute":
             label = 1 if future_return > target_return else 0
         elif label_mode == "outperform-spy":
@@ -305,7 +364,7 @@ def build_samples(
         features = [
             stock_r20,
             stock_r60,
-            stdev(daily_returns) * math.sqrt(252),
+            vol20,
             spy_r20,
             sector_r20,
             math.log(max(volumes[idx], 1.0) / avg_volume20),
@@ -313,6 +372,18 @@ def build_samples(
             stock_r20 - sector_r20,
             stock_r60 - spy_r60,
             stock_r60 - sector_r60,
+            price / ma20 - 1.0,
+            price / ma50 - 1.0,
+            ma20 / ma20_prev5 - 1.0,
+            ma50 / ma50_prev10 - 1.0,
+            1.0 if ma20 > ma50 else 0.0,
+            price / high20 - 1.0,
+            price / high60 - 1.0,
+            abs(price / ma20 - 1.0),
+            vol20 / vol60 - 1.0 if vol60 > 1e-12 else 0.0,
+            min(simple_returns_20) if simple_returns_20 else 0.0,
+            max(simple_returns_20) if simple_returns_20 else 0.0,
+            rsi(stock_closes, idx),
         ]
         samples.append(
             Sample(
@@ -567,7 +638,7 @@ def compact_for_stdout(value: Any) -> Any:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="V1/V2 stock probability model backtest.")
+    parser = argparse.ArgumentParser(description="V1/V2/V3 stock probability model backtest.")
     parser.add_argument("--symbol", required=True, help="Stock ticker, e.g. MSFT.")
     parser.add_argument("--sector-etf", required=True, help="Sector ETF ticker, e.g. QQQ, SMH, XLF.")
     parser.add_argument("--range", default="10y", help="Yahoo range, e.g. 5y, 10y, max. Default: 10y.")
@@ -577,7 +648,7 @@ def parse_args() -> argparse.Namespace:
         "--label-mode",
         choices=["absolute", "outperform-spy", "outperform-sector", "outperform-both"],
         default="absolute",
-        help="Label definition. V2 benchmark-relative mode can use outperform-both.",
+        help="Label definition. Benchmark-relative mode can use outperform-both.",
     )
     parser.add_argument("--min-train-samples", type=int, default=504, help="About two trading years by default.")
     parser.add_argument("--retrain-every", type=int, default=20)
@@ -640,7 +711,13 @@ def main() -> int:
     )
     report = {
         "as_of_utc": utc_now_iso(),
-        "model": "pure_python_logistic_regression_v2" if args.label_mode != "absolute" or len(FEATURES) > 6 else "pure_python_logistic_regression_v1",
+        "model": (
+            "pure_python_logistic_regression_v3"
+            if len(FEATURES) > 10
+            else "pure_python_logistic_regression_v2"
+            if args.label_mode != "absolute" or len(FEATURES) > 6
+            else "pure_python_logistic_regression_v1"
+        ),
         "definition": {
             "symbol": symbol,
             "sector_etf": sector,
@@ -657,6 +734,7 @@ def main() -> int:
             "volume_anomaly": "log(current volume / trailing 20-day average volume)",
             "volatility": "annualized standard deviation of trailing 20 daily log returns",
             "relative_strength": "stock trailing return minus benchmark trailing return",
+            "trend_quality": "moving-average position, slope, trend alignment, recent drawdown, volatility regime, and RSI",
         },
         "data": {
             "sources": {ticker: chart.get("source") for ticker, chart in charts.items()},

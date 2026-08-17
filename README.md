@@ -1,4 +1,4 @@
-# Probability Model V1/V2
+# Probability Model V1/V2/V3
 
 Research tooling for estimating the probability that a stock clears a future
 return or benchmark-relative event, then validating that probability with
@@ -21,7 +21,8 @@ outperform-both:   stock beats both SPY and sector ETF by target return
 
 ## Features
 
-The V2 model uses ten daily-price features:
+The V3 model uses daily-price, relative-strength, trend-quality, and volatility
+features:
 
 - stock trailing 20-day return
 - stock trailing 60-day return
@@ -33,13 +34,24 @@ The V2 model uses ten daily-price features:
 - stock 20-day return minus sector ETF 20-day return
 - stock 60-day return minus SPY 60-day return
 - stock 60-day return minus sector ETF 60-day return
+- price versus MA20 and MA50
+- MA20 and MA50 slope
+- MA20 above MA50 trend alignment
+- drawdown from 20-day and 60-day highs
+- extension versus MA20
+- 20-day volatility versus 60-day volatility
+- max daily drop and gain over the last 20 days
+- RSI14
 
 ## Scripts
 
 ```text
 scripts/download_price_csv.py
+scripts/feature_diagnostics.py
 scripts/probability_backtest_v1.py
 scripts/probability_backtest_v2.py
+scripts/probability_backtest_v3.py
+scripts/probability_backtest_v4.py
 ```
 
 `download_price_csv.py` downloads daily CSV files from Yahoo's public chart
@@ -48,8 +60,14 @@ from another data provider.
 
 `probability_backtest_v1.py` builds samples, trains a pure-Python logistic
 regression model, runs a walk-forward backtest, and reports probability metrics.
-`probability_backtest_v2.py` is a V2-named entrypoint that reuses the same
-implementation for backward compatibility.
+`probability_backtest_v2.py` and `probability_backtest_v3.py` are named
+entrypoints that reuse the same implementation for backward compatibility.
+`feature_diagnostics.py` ranks features with single-feature AUC, IC, bucket
+tests, and optional leave-one-out model tests.
+`probability_backtest_v4.py` runs purged walk-forward V4 experiments with
+absolute and alpha labels, 5-day sampling, regime diagnostics, block-bootstrap
+AUC confidence intervals, probability buckets, coefficient stability, and pooled
+models.
 
 ## Quick Start
 
@@ -89,6 +107,70 @@ python3 scripts/probability_backtest_v2.py \
   --thresholds 0.75,0.80,0.85 \
   --probability-band 0.80-0.90 \
   --output output/msft_probability_backtest_v2.json
+```
+
+Run a V3 trend-quality backtest:
+
+```bash
+python3 scripts/probability_backtest_v3.py \
+  --symbol MSFT \
+  --sector-etf QQQ \
+  --stock-csv data/MSFT.csv \
+  --spy-csv data/SPY.csv \
+  --sector-csv data/QQQ.csv \
+  --label-mode absolute \
+  --target-return 0.02 \
+  --signal-threshold 0.60 \
+  --thresholds 0.45,0.50,0.55,0.60,0.65 \
+  --probability-band 0.55-0.65 \
+  --output output/msft_probability_backtest_v3_target_2pct.json
+```
+
+Run fast feature diagnostics across multiple stocks:
+
+```bash
+python3 scripts/feature_diagnostics.py \
+  --symbols MSFT,AMZN,AAPL,GOOGL \
+  --sector-etfs MSFT=QQQ,AMZN=XLY,AAPL=QQQ,GOOGL=QQQ \
+  --target-return 0.02 \
+  --skip-leave-one-out \
+  --output output/feature_diagnostics_fast.json
+```
+
+Run the slower leave-one-out feature test for one stock:
+
+```bash
+python3 scripts/feature_diagnostics.py \
+  --symbols MSFT \
+  --sector-etfs QQQ \
+  --target-return 0.02 \
+  --epochs 200 \
+  --output output/msft_feature_diagnostics_full.json
+```
+
+Run the V4 experiment matrix:
+
+```bash
+python3 scripts/probability_backtest_v4.py \
+  --symbols MSFT,AMZN,AAPL,GOOGL \
+  --sector-etfs MSFT=QQQ,AMZN=XLY,AAPL=QQQ,GOOGL=QQQ \
+  --target-return 0.02 \
+  --horizon-days 20 \
+  --sample-step 5 \
+  --signal-threshold 0.60 \
+  --epochs 120 \
+  --bootstrap-count 100 \
+  --output output/probability_backtest_v4_report.json
+```
+
+V4 model matrix:
+
+```text
+V4-A_abs_core:             absolute-return label, core features
+V4-B_alpha_core:           SPY-excess-return label, core features
+V4-C_alpha_regime:         alpha label, core + regime/interactions
+V4-D_pooled_alpha:         pooled alpha model with ticker intercepts
+V4-E_pooled_alpha_regime:  pooled alpha model with ticker intercepts + regime
 ```
 
 Test a harder target, such as future 20-day return above 5%:

@@ -3,8 +3,10 @@ __pycache__/
 
 data/
 output/
+outputs/
 state/
 logs/
 tmp/
 
+node_modules
 .DS_Store
