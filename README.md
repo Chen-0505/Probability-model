@@ -1,24 +1,27 @@
-# Probability Model V1
+# Probability Model V1/V2
 
-V1 research tooling for estimating the probability that a stock rises over a
-future holding window, then validating that probability with walk-forward
-backtests.
+Research tooling for estimating the probability that a stock clears a future
+return or benchmark-relative event, then validating that probability with
+walk-forward backtests.
 
-The current model predicts:
+The model predicts:
 
 ```text
-P(future horizon return > target return | current close information)
+P(future event is true | current close information)
 ```
 
-Default target:
+Supported label modes:
 
 ```text
-future 20-trading-day return > 0%
+absolute:          future stock return > target return
+outperform-spy:    future stock return - SPY return > target return
+outperform-sector: future stock return - sector ETF return > target return
+outperform-both:   stock beats both SPY and sector ETF by target return
 ```
 
 ## Features
 
-The V1 model uses six daily-price features:
+The V2 model uses ten daily-price features:
 
 - stock trailing 20-day return
 - stock trailing 60-day return
@@ -26,12 +29,17 @@ The V1 model uses six daily-price features:
 - SPY trailing 20-day return
 - sector ETF trailing 20-day return
 - volume anomaly, defined as `log(current volume / trailing 20-day average volume)`
+- stock 20-day return minus SPY 20-day return
+- stock 20-day return minus sector ETF 20-day return
+- stock 60-day return minus SPY 60-day return
+- stock 60-day return minus sector ETF 60-day return
 
 ## Scripts
 
 ```text
 scripts/download_price_csv.py
 scripts/probability_backtest_v1.py
+scripts/probability_backtest_v2.py
 ```
 
 `download_price_csv.py` downloads daily CSV files from Yahoo's public chart
@@ -40,6 +48,8 @@ from another data provider.
 
 `probability_backtest_v1.py` builds samples, trains a pure-Python logistic
 regression model, runs a walk-forward backtest, and reports probability metrics.
+`probability_backtest_v2.py` is a V2-named entrypoint that reuses the same
+implementation for backward compatibility.
 
 ## Quick Start
 
@@ -63,6 +73,22 @@ python3 scripts/probability_backtest_v1.py \
   --sector-csv data/QQQ.csv \
   --signal-threshold 0.80 \
   --output output/msft_probability_backtest_v1_threshold_080.json
+```
+
+Run a V2 benchmark-relative backtest:
+
+```bash
+python3 scripts/probability_backtest_v2.py \
+  --symbol MSFT \
+  --sector-etf QQQ \
+  --stock-csv data/MSFT.csv \
+  --spy-csv data/SPY.csv \
+  --sector-csv data/QQQ.csv \
+  --label-mode outperform-both \
+  --signal-threshold 0.80 \
+  --thresholds 0.75,0.80,0.85 \
+  --probability-band 0.80-0.90 \
+  --output output/msft_probability_backtest_v2.json
 ```
 
 Test a harder target, such as future 20-day return above 5%:
@@ -91,6 +117,17 @@ Key output fields:
 - `brier_score`: probability error; lower is better.
 - `log_loss`: probability error that heavily penalizes confident wrong calls.
 - `calibration`: compares predicted probability buckets with actual hit rates.
+- `threshold_scan`: one-run comparison across multiple probability thresholds.
+- `probability_band`: optional interval rule such as `0.80-0.90`.
+- `all_avg_excess_vs_spy_pct`: average future excess return versus SPY.
+- `all_avg_excess_vs_sector_pct`: average future excess return versus sector ETF.
+- `strategy.total_return_pct`: non-overlapping strategy return from model signals.
+- `strategy.max_drawdown_pct`: maximum drawdown of the strategy equity curve.
+- `strategy.equity_curve`: full curve in the output JSON file when `--output` is used.
+
+When `--output` is provided, the full JSON file keeps the complete equity
+curve. The terminal printout is compacted and shows only the number of curve
+points plus the last five points.
 
 ## Notes
 

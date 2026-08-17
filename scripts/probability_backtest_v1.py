@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""V1 probability model and walk-forward backtest for a single stock.
+"""V1/V2 probability model and walk-forward backtest for a single stock.
 
 The model predicts:
-  P(future horizon return > target return | current close information)
+  P(future event is true | current close information)
 
 Features:
 - stock 20-day return
@@ -11,6 +11,10 @@ Features:
 - SPY 20-day return
 - sector ETF 20-day return
 - volume anomaly
+- stock 20-day relative strength versus SPY
+- stock 20-day relative strength versus sector ETF
+- stock 60-day relative strength versus SPY
+- stock 60-day relative strength versus sector ETF
 
 This is research tooling only. It does not place trades.
 """
@@ -36,6 +40,10 @@ FEATURES = [
     "spy_r20",
     "sector_r20",
     "volume_anomaly",
+    "r20_vs_spy",
+    "r20_vs_sector",
+    "r60_vs_spy",
+    "r60_vs_sector",
 ]
 
 
@@ -45,6 +53,8 @@ class Sample:
     features: list[float]
     label: int
     future_return: float
+    future_spy_return: float
+    future_sector_return: float
 
 
 def utc_now_iso() -> str:
@@ -248,6 +258,7 @@ def build_samples(
     sector_rows: list[dict[str, Any]],
     horizon_days: int,
     target_return: float,
+    label_mode: str,
 ) -> list[Sample]:
     stock_by_date = {row["date"]: row for row in stock_rows}
     spy_by_date = {row["date"]: row for row in spy_rows}
@@ -273,20 +284,44 @@ def build_samples(
         if avg_volume20 <= 0:
             continue
         future_return = stock_closes[idx + horizon_days] / stock_closes[idx] - 1.0
+        future_spy_return = spy_closes[idx + horizon_days] / spy_closes[idx] - 1.0
+        future_sector_return = sector_closes[idx + horizon_days] / sector_closes[idx] - 1.0
+        stock_r20 = pct_return(stock_closes, idx, 20)
+        stock_r60 = pct_return(stock_closes, idx, 60)
+        spy_r20 = pct_return(spy_closes, idx, 20)
+        spy_r60 = pct_return(spy_closes, idx, 60)
+        sector_r20 = pct_return(sector_closes, idx, 20)
+        sector_r60 = pct_return(sector_closes, idx, 60)
+        if label_mode == "absolute":
+            label = 1 if future_return > target_return else 0
+        elif label_mode == "outperform-spy":
+            label = 1 if future_return - future_spy_return > target_return else 0
+        elif label_mode == "outperform-sector":
+            label = 1 if future_return - future_sector_return > target_return else 0
+        elif label_mode == "outperform-both":
+            label = 1 if min(future_return - future_spy_return, future_return - future_sector_return) > target_return else 0
+        else:
+            raise RuntimeError(f"Unsupported label_mode: {label_mode}")
         features = [
-            pct_return(stock_closes, idx, 20),
-            pct_return(stock_closes, idx, 60),
+            stock_r20,
+            stock_r60,
             stdev(daily_returns) * math.sqrt(252),
-            pct_return(spy_closes, idx, 20),
-            pct_return(sector_closes, idx, 20),
+            spy_r20,
+            sector_r20,
             math.log(max(volumes[idx], 1.0) / avg_volume20),
+            stock_r20 - spy_r20,
+            stock_r20 - sector_r20,
+            stock_r60 - spy_r60,
+            stock_r60 - sector_r60,
         ]
         samples.append(
             Sample(
                 date=dates[idx],
                 features=features,
-                label=1 if future_return > target_return else 0,
+                label=label,
                 future_return=future_return,
+                future_spy_return=future_spy_return,
+                future_sector_return=future_sector_return,
             )
         )
     return samples
@@ -307,7 +342,88 @@ def auc_score(items: list[dict[str, Any]]) -> float | None:
     return wins / (len(positives) * len(negatives))
 
 
-def summarize_predictions(predictions: list[dict[str, Any]], signal_threshold: float) -> dict[str, Any]:
+def max_drawdown(equity_curve: list[dict[str, Any]]) -> float:
+    peak = 1.0
+    worst = 0.0
+    for point in equity_curve:
+        equity = point["equity"]
+        peak = max(peak, equity)
+        if peak > 0:
+            worst = min(worst, equity / peak - 1.0)
+    return worst
+
+
+def signal_summary(
+    predictions: list[dict[str, Any]],
+    signal_fn: Any,
+    rule_name: str,
+    horizon_days: int,
+    include_curve: bool,
+) -> dict[str, Any]:
+    signals = [item for item in predictions if signal_fn(item["probability"])]
+    equity = 1.0
+    equity_curve = []
+    trades = []
+    idx = 0
+    while idx < len(predictions):
+        item = predictions[idx]
+        if signal_fn(item["probability"]):
+            trade_return = item["future_return"]
+            equity *= 1.0 + trade_return
+            trades.append(item)
+            equity_curve.append(
+                {
+                    "date": item["date"],
+                    "equity": round(equity, 6),
+                    "trade_return_pct": round(trade_return * 100, 2),
+                    "probability": item["probability"],
+                    "label": item["label"],
+                }
+            )
+            idx += horizon_days
+        else:
+            equity_curve.append(
+                {
+                    "date": item["date"],
+                    "equity": round(equity, 6),
+                    "trade_return_pct": 0.0,
+                    "probability": item["probability"],
+                    "label": item["label"],
+                }
+            )
+            idx += 1
+
+    strategy = {
+        "method": "non_overlapping_horizon_trades",
+        "horizon_days": horizon_days,
+        "trade_count": len(trades),
+        "trade_hit_rate": round(sum(item["label"] for item in trades) / len(trades), 4) if trades else None,
+        "total_return_pct": round((equity - 1.0) * 100, 2),
+        "max_drawdown_pct": round(max_drawdown(equity_curve) * 100, 2),
+        "avg_trade_return_pct": round(sum(item["future_return"] for item in trades) / len(trades) * 100, 2) if trades else None,
+    }
+    if include_curve:
+        strategy["equity_curve"] = equity_curve
+
+    return {
+        "rule": rule_name,
+        "signal_count": len(signals),
+        "signal_rate": round(len(signals) / len(predictions), 4),
+        "signal_hit_rate": round(sum(item["label"] for item in signals) / len(signals), 4) if signals else None,
+        "signal_avg_future_return_pct": round(sum(item["future_return"] for item in signals) / len(signals) * 100, 2) if signals else None,
+        "signal_avg_excess_vs_spy_pct": round(sum(item["future_excess_vs_spy"] for item in signals) / len(signals) * 100, 2) if signals else None,
+        "signal_avg_excess_vs_sector_pct": round(sum(item["future_excess_vs_sector"] for item in signals) / len(signals) * 100, 2) if signals else None,
+        "strategy": strategy,
+    }
+
+
+def summarize_predictions(
+    predictions: list[dict[str, Any]],
+    signal_threshold: float,
+    horizon_days: int,
+    thresholds: list[float],
+    probability_band: tuple[float, float] | None,
+) -> dict[str, Any]:
     eps = 1e-12
     log_loss = -sum(
         item["label"] * math.log(max(item["probability"], eps))
@@ -315,7 +431,6 @@ def summarize_predictions(predictions: list[dict[str, Any]], signal_threshold: f
         for item in predictions
     ) / len(predictions)
     brier = sum((item["probability"] - item["label"]) ** 2 for item in predictions) / len(predictions)
-    signals = [item for item in predictions if item["probability"] >= signal_threshold]
     baseline_hit_rate = sum(item["label"] for item in predictions) / len(predictions)
     calibration = []
     for low in [i / 10 for i in range(10)]:
@@ -331,6 +446,34 @@ def summarize_predictions(predictions: list[dict[str, Any]], signal_threshold: f
                     "avg_future_return_pct": round(sum(item["future_return"] for item in bucket) / len(bucket) * 100, 2),
                 }
             )
+    threshold_scan = [
+        signal_summary(
+            predictions,
+            signal_fn=lambda probability, threshold=threshold: probability >= threshold,
+            rule_name=f"probability >= {threshold:.4f}",
+            horizon_days=horizon_days,
+            include_curve=False,
+        )
+        for threshold in thresholds
+    ]
+    band_summary = None
+    if probability_band:
+        low, high = probability_band
+        band_summary = signal_summary(
+            predictions,
+            signal_fn=lambda probability: low <= probability <= high,
+            rule_name=f"{low:.4f} <= probability <= {high:.4f}",
+            horizon_days=horizon_days,
+            include_curve=True,
+        )
+
+    primary = signal_summary(
+        predictions,
+        signal_fn=lambda probability: probability >= signal_threshold,
+        rule_name=f"probability >= {signal_threshold:.4f}",
+        horizon_days=horizon_days,
+        include_curve=True,
+    )
     return {
         "samples": len(predictions),
         "baseline_hit_rate": round(baseline_hit_rate, 4),
@@ -338,11 +481,12 @@ def summarize_predictions(predictions: list[dict[str, Any]], signal_threshold: f
         "brier_score": round(brier, 4),
         "auc": round(auc_score(predictions), 4) if auc_score(predictions) is not None else None,
         "signal_threshold": signal_threshold,
-        "signal_count": len(signals),
-        "signal_rate": round(len(signals) / len(predictions), 4),
-        "signal_hit_rate": round(sum(item["label"] for item in signals) / len(signals), 4) if signals else None,
-        "signal_avg_future_return_pct": round(sum(item["future_return"] for item in signals) / len(signals) * 100, 2) if signals else None,
         "all_avg_future_return_pct": round(sum(item["future_return"] for item in predictions) / len(predictions) * 100, 2),
+        "all_avg_excess_vs_spy_pct": round(sum(item["future_excess_vs_spy"] for item in predictions) / len(predictions) * 100, 2),
+        "all_avg_excess_vs_sector_pct": round(sum(item["future_excess_vs_sector"] for item in predictions) / len(predictions) * 100, 2),
+        **{key: value for key, value in primary.items() if key != "rule"},
+        "threshold_scan": threshold_scan,
+        "probability_band": band_summary,
         "calibration": calibration,
     }
 
@@ -376,22 +520,70 @@ def walk_forward(
                 "label": sample.label,
                 "future_return": sample.future_return,
                 "future_return_pct": round(sample.future_return * 100, 2),
+                "future_spy_return": sample.future_spy_return,
+                "future_spy_return_pct": round(sample.future_spy_return * 100, 2),
+                "future_sector_return": sample.future_sector_return,
+                "future_sector_return_pct": round(sample.future_sector_return * 100, 2),
+                "future_excess_vs_spy": sample.future_return - sample.future_spy_return,
+                "future_excess_vs_spy_pct": round((sample.future_return - sample.future_spy_return) * 100, 2),
+                "future_excess_vs_sector": sample.future_return - sample.future_sector_return,
+                "future_excess_vs_sector_pct": round((sample.future_return - sample.future_sector_return) * 100, 2),
                 "features": {name: round(value, 6) for name, value in zip(FEATURES, sample.features)},
             }
         )
     return predictions
 
 
+def parse_float_list(value: str) -> list[float]:
+    return [float(item.strip()) for item in value.split(",") if item.strip()]
+
+
+def parse_probability_band(value: str | None) -> tuple[float, float] | None:
+    if not value:
+        return None
+    if "-" not in value:
+        raise RuntimeError("--probability-band must look like 0.80-0.90")
+    low_text, high_text = value.split("-", 1)
+    low = float(low_text.strip())
+    high = float(high_text.strip())
+    if not 0 <= low <= high <= 1:
+        raise RuntimeError("--probability-band must satisfy 0 <= low <= high <= 1")
+    return low, high
+
+
+def compact_for_stdout(value: Any) -> Any:
+    if isinstance(value, dict):
+        compact = {}
+        for key, item in value.items():
+            if key == "equity_curve" and isinstance(item, list):
+                compact["equity_curve_points"] = len(item)
+                compact["equity_curve_tail"] = item[-5:]
+            else:
+                compact[key] = compact_for_stdout(item)
+        return compact
+    if isinstance(value, list):
+        return [compact_for_stdout(item) for item in value]
+    return value
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="V1 stock probability model backtest.")
+    parser = argparse.ArgumentParser(description="V1/V2 stock probability model backtest.")
     parser.add_argument("--symbol", required=True, help="Stock ticker, e.g. MSFT.")
     parser.add_argument("--sector-etf", required=True, help="Sector ETF ticker, e.g. QQQ, SMH, XLF.")
     parser.add_argument("--range", default="10y", help="Yahoo range, e.g. 5y, 10y, max. Default: 10y.")
     parser.add_argument("--horizon-days", type=int, default=20)
     parser.add_argument("--target-return", type=float, default=0.0, help="Future return threshold as decimal. 0.05 means +5%%.")
+    parser.add_argument(
+        "--label-mode",
+        choices=["absolute", "outperform-spy", "outperform-sector", "outperform-both"],
+        default="absolute",
+        help="Label definition. V2 benchmark-relative mode can use outperform-both.",
+    )
     parser.add_argument("--min-train-samples", type=int, default=504, help="About two trading years by default.")
     parser.add_argument("--retrain-every", type=int, default=20)
     parser.add_argument("--signal-threshold", type=float, default=0.55)
+    parser.add_argument("--thresholds", default="0.75,0.80,0.85", help="Comma-separated thresholds for one-run scanning.")
+    parser.add_argument("--probability-band", default=None, help="Optional interval rule, e.g. 0.80-0.90.")
     parser.add_argument("--cache", default="state/probability_backtest_cache.json")
     parser.add_argument("--output", default=None, help="Optional JSON output path.")
     parser.add_argument("--stock-csv", default=None, help="Optional local CSV for --symbol with Date, Close, Volume columns.")
@@ -430,6 +622,7 @@ def main() -> int:
         charts[sector]["rows"],
         horizon_days=args.horizon_days,
         target_return=args.target_return,
+        label_mode=args.label_mode,
     )
     if len(samples) <= args.min_train_samples:
         raise RuntimeError(
@@ -447,16 +640,23 @@ def main() -> int:
     )
     report = {
         "as_of_utc": utc_now_iso(),
-        "model": "pure_python_logistic_regression_v1",
+        "model": "pure_python_logistic_regression_v2" if args.label_mode != "absolute" or len(FEATURES) > 6 else "pure_python_logistic_regression_v1",
         "definition": {
             "symbol": symbol,
             "sector_etf": sector,
             "horizon_days": args.horizon_days,
             "target_return": args.target_return,
-            "label": f"future_{args.horizon_days}d_return > {args.target_return:.4f}",
+            "label_mode": args.label_mode,
+            "label": {
+                "absolute": f"future_{args.horizon_days}d_stock_return > {args.target_return:.4f}",
+                "outperform-spy": f"future_{args.horizon_days}d_stock_return - SPY return > {args.target_return:.4f}",
+                "outperform-sector": f"future_{args.horizon_days}d_stock_return - sector ETF return > {args.target_return:.4f}",
+                "outperform-both": f"min(stock excess vs SPY, stock excess vs sector ETF) > {args.target_return:.4f}",
+            }[args.label_mode],
             "features": FEATURES,
             "volume_anomaly": "log(current volume / trailing 20-day average volume)",
             "volatility": "annualized standard deviation of trailing 20 daily log returns",
+            "relative_strength": "stock trailing return minus benchmark trailing return",
         },
         "data": {
             "sources": {ticker: chart.get("source") for ticker, chart in charts.items()},
@@ -466,14 +666,21 @@ def main() -> int:
             "walk_forward_start": predictions[0]["date"],
             "walk_forward_end": predictions[-1]["date"],
         },
-        "metrics": summarize_predictions(predictions, args.signal_threshold),
+        "metrics": summarize_predictions(
+            predictions,
+            args.signal_threshold,
+            args.horizon_days,
+            parse_float_list(args.thresholds),
+            parse_probability_band(args.probability_band),
+        ),
         "recent_predictions": predictions[-10:],
     }
     if args.output:
         output_path = Path(args.output)
-        write_json(output_path, report)
         report["output_file"] = str(output_path)
-    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        write_json(output_path, report)
+    print_report = compact_for_stdout(report) if args.output else report
+    print(json.dumps(print_report, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 
 
